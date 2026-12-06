@@ -1,6 +1,7 @@
 import argparse
 import logging
 import multiprocessing as mp
+from multiprocessing.connection import Connection
 import os
 import re
 
@@ -33,10 +34,10 @@ from helpers import (
 )
 
 
-def diarize_parallel(audio: torch.Tensor, device, queue: mp.Queue):
-    model = MSDDDiarizer(device=device)
-    result = model.diarize(audio)
-    queue.put(result)
+def diarize_parallel(audio: torch.Tensor, device, sender: Connection):
+    with sender:
+        model = MSDDDiarizer(device=device)
+        sender.send(model.diarize(audio))
 
 
 mp.set_start_method("spawn", force=True)
@@ -186,16 +187,17 @@ if __name__ == "__main__":
     audio_waveform = faster_whisper.decode_audio(vocal_target)
 
     logging.info("Starting Nemo process with vocal_target: ", vocal_target)
-    results_queue = mp.Queue()
+    results_reader, results_writer = mp.Pipe(duplex=False)
     nemo_process = mp.Process(
         target=diarize_parallel,
         args=(
             torch.from_numpy(audio_waveform).unsqueeze(0),
             args.device,
-            results_queue,
+            results_writer,
         ),
     )
     nemo_process.start()
+    results_writer.close()
     # Transcribe the audio file
 
     whisper_model = faster_whisper.WhisperModel(
@@ -268,11 +270,15 @@ if __name__ == "__main__":
 
     word_timestamps = postprocess_results(text_starred, spans, stride, scores)
 
+    with results_reader:
+        try:
+            speaker_ts = results_reader.recv()
+        except EOFError as error:
+            nemo_process.join()
+            raise RuntimeError(
+                f"Diarization process exited with code {nemo_process.exitcode} without returning results."
+            ) from error
     nemo_process.join()
-    if results_queue.empty():
-        raise RuntimeError("Diarization process did not return any results.")
-
-    speaker_ts = results_queue.get_nowait()
 
     wsm = get_words_speaker_mapping(word_timestamps, speaker_ts, "start")
 
